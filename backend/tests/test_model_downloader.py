@@ -233,3 +233,96 @@ def test_hash_mismatch_is_rejected(model_env: str) -> None:
     # A model that fails verification is never installed and its .part is cleaned up.
     assert not os.path.exists(model_env)
     assert not os.path.exists(model_env + PART_SUFFIX)
+
+
+def test_permanent_4xx_fails_fast_without_retrying(
+    model_env: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    class _NotFoundHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            nonlocal calls
+            calls += 1
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    async def _no_sleep(_seconds: float) -> None:
+        raise AssertionError("4xx errors should not trigger retry backoff")
+
+    monkeypatch.setattr(model_downloader.asyncio, "sleep", _no_sleep)
+    server = _serve(_NotFoundHandler)
+    _set_url(f"http://127.0.0.1:{server.server_port}/m")
+    try:
+        with pytest.raises(RuntimeError, match="HTTP 404"):
+            asyncio.run(ensure_model(MODEL_KEY, max_retries=3))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert calls == 1
+
+
+def test_malformed_content_length_and_206_content_range_fallback(
+    model_env: str,
+) -> None:
+    class _BadHeaderHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", "invalid")
+            self.end_headers()
+            self.wfile.write(BODY)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = _serve(_BadHeaderHandler)
+    _set_url(f"http://127.0.0.1:{server.server_port}/m")
+    try:
+        path = asyncio.run(ensure_model(MODEL_KEY))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert os.path.exists(path)
+
+    part_path = model_env + PART_SUFFIX
+    os.remove(path)
+    with open(part_path, "wb") as f:
+        f.write(BODY[: 64 * 1024])
+
+    class _RangeNoLengthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            chunk = BODY[64 * 1024 :]
+            self.send_response(206)
+            self.send_header(
+                "Content-Range", f"bytes {64 * 1024}-{len(BODY) - 1}/{len(BODY)}"
+            )
+            self.end_headers()
+            self.wfile.write(chunk)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    progress: list[tuple[float, int, int]] = []
+    server = _serve(_RangeNoLengthHandler)
+    _set_url(f"http://127.0.0.1:{server.server_port}/m")
+    try:
+        path = asyncio.run(
+            ensure_model(
+                MODEL_KEY,
+                progress_callback=lambda pct, dl, total: progress.append(
+                    (pct, dl, total)
+                ),
+            )
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert os.path.exists(path)
+    assert progress
+    assert all(total == len(BODY) and dl <= total for _, dl, total in progress)

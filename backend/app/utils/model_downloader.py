@@ -22,6 +22,26 @@ PART_SUFFIX = ".part"
 RETRYABLE_EXCEPTIONS = (httpx.TransportError, httpx.HTTPStatusError)
 
 
+def _parse_content_length(value: Optional[str]) -> int:
+    if not value:
+        return 0
+    try:
+        parsed = int(value.strip())
+    except ValueError:
+        return 0
+    return parsed if parsed > 0 else 0
+
+
+def _parse_content_range_total(value: Optional[str]) -> int:
+    if not value or "/" not in value:
+        return 0
+    total_part = value.rsplit("/", 1)[1].strip()
+    if not total_part.isdigit():
+        return 0
+    parsed = int(total_part)
+    return parsed if parsed > 0 else 0
+
+
 async def verify_sha256(file_path: str, expected_sha256: str) -> bool:
     """Verify the SHA-256 checksum of a file."""
 
@@ -77,9 +97,14 @@ async def _download_to_part(
         # anything else (200) is a full body, so we overwrite from scratch.
         resuming = response.status_code == 206
         mode = "ab" if resuming else "wb"
-        content_length = int(response.headers.get("Content-Length", 0))
+        content_length = _parse_content_length(response.headers.get("Content-Length"))
         if resuming:
-            total_size = content_length + existing_size
+            if content_length > 0:
+                total_size = content_length + existing_size
+            else:
+                total_size = _parse_content_range_total(
+                    response.headers.get("Content-Range")
+                )
             downloaded = existing_size
         else:
             total_size = content_length
@@ -164,6 +189,12 @@ async def ensure_model(
                     await asyncio.sleep(2**attempt)
 
         except RETRYABLE_EXCEPTIONS as e:
+            if isinstance(e, httpx.HTTPStatusError):
+                status = e.response.status_code
+                if status != 429 and status < 500:
+                    raise RuntimeError(
+                        f"Failed to download model {model_key}: HTTP {status}"
+                    ) from e
             logger.warning(
                 f"Download attempt {attempt}/{max_retries} failed for "
                 f"{model_key}: {type(e).__name__}: {e}"
